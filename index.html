@@ -1,0 +1,431 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Трекинг рук + траектория на чёрном экране</title>
+    <!-- MediaPipe Hands -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            background: #0a0f1e;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            font-family: 'Segoe UI', Roboto, system-ui, sans-serif;
+            padding: 20px;
+        }
+
+        .dashboard {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 20px;
+            justify-content: center;
+            align-items: flex-start;
+        }
+
+        /* Экран с видео + отрисовка рук */
+        .video-card {
+            background: #000;
+            border-radius: 1.5rem;
+            padding: 0.5rem;
+            box-shadow: 0 20px 35px rgba(0,0,0,0.5);
+            position: relative;
+        }
+        .video-canvas-container {
+            border-radius: 1rem;
+            overflow: hidden;
+            background: #1a1a2e;
+        }
+        #videoCanvas {
+            display: block;
+            width: 640px;
+            height: 480px;
+            cursor: crosshair;
+        }
+
+        /* Экран с траекторией (чёрный) */
+        .trail-card {
+            background: #000;
+            border-radius: 1.5rem;
+            padding: 0.5rem;
+            box-shadow: 0 20px 35px rgba(0,0,0,0.5);
+        }
+        .trail-canvas-container {
+            border-radius: 1rem;
+            overflow: hidden;
+            background: black;
+        }
+        #trailCanvas {
+            display: block;
+            width: 640px;
+            height: 480px;
+            background: black;
+        }
+
+        .info-bar {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-top: 12px;
+            gap: 15px;
+            padding: 0 8px;
+        }
+        .tracker-status {
+            background: #0f121c;
+            padding: 5px 15px;
+            border-radius: 2rem;
+            font-weight: bold;
+            font-size: 0.9rem;
+        }
+        .status-active {
+            color: #4caf50;
+        }
+        .status-inactive {
+            color: #ff5555;
+        }
+        button {
+            background: #2e3b4e;
+            border: none;
+            color: white;
+            padding: 5px 16px;
+            border-radius: 2rem;
+            font-weight: bold;
+            cursor: pointer;
+            transition: 0.2s;
+        }
+        button:hover {
+            background: #ff8c42;
+            color: #0a0f1e;
+        }
+        .legend {
+            font-size: 0.7rem;
+            color: #aaa;
+            background: #0f121c;
+            padding: 4px 12px;
+            border-radius: 1rem;
+        }
+        @media (max-width: 1400px) {
+            #videoCanvas, #trailCanvas { width: 520px; height: 390px; }
+        }
+        @media (max-width: 1100px) {
+            .dashboard { flex-direction: column; align-items: center; }
+            #videoCanvas, #trailCanvas { width: 90vw; height: calc(90vw * 0.75); }
+        }
+    </style>
+</head>
+<body>
+<div class="dashboard">
+    <!-- Левый экран: видео + скелет рук -->
+    <div class="video-card">
+        <div class="video-canvas-container">
+            <canvas id="videoCanvas" width="800" height="600"></canvas>
+        </div>
+        <div class="info-bar">
+            <div class="tracker-status" id="trackerStatus">
+                🔴 ТРЕКЕР ВЫКЛ
+            </div>
+            <div class="legend">
+                🟢 Правая рука &nbsp;|&nbsp; 🔵 Левая рука
+            </div>
+        </div>
+    </div>
+
+    <!-- Правый экран: чёрный фон + линии траектории -->
+    <div class="trail-card">
+        <div class="trail-canvas-container">
+            <canvas id="trailCanvas" width="800" height="600"></canvas>
+        </div>
+        <div class="info-bar">
+            <div class="legend">
+                📈 Траектория движения (правая — красная, левая — синяя)
+            </div>
+            <button id="clearTrailBtn">🗑 Очистить след</button>
+        </div>
+    </div>
+</div>
+
+<!-- Скрытое видео для MediaPipe (не отображается) -->
+<video id="webcam" style="position: fixed; top: -1000px; left: -1000px; width: 1px; height: 1px;" autoplay playsinline></video>
+
+<script>
+    (function() {
+        // ----- Элементы -----
+        const videoCanvas = document.getElementById('videoCanvas');
+        const videoCtx = videoCanvas.getContext('2d');
+        const trailCanvas = document.getElementById('trailCanvas');
+        const trailCtx = trailCanvas.getContext('2d');
+        const statusDiv = document.getElementById('trackerStatus');
+        const clearBtn = document.getElementById('clearTrailBtn');
+        
+        // Размеры
+        const W = 800, H = 600;
+        
+        // ----- Данные для траекторий (чёрный экран) -----
+        let leftTrail = [];     // точки {x, y}
+        let rightTrail = [];
+        let lastLeft = null;
+        let lastRight = null;
+        
+        // Флаги для статуса
+        let leftDetected = false;
+        let rightDetected = false;
+        
+        // ----- Инициализация чёрного экрана -----
+        function clearBlackCanvas() {
+            trailCtx.fillStyle = "#000000";
+            trailCtx.fillRect(0, 0, W, H);
+        }
+        
+        // Перерисовка всех траекторий на чёрном экране
+        function redrawTrails() {
+            clearBlackCanvas();
+            
+            // Левая рука (синяя)
+            if (leftTrail.length > 1) {
+                trailCtx.beginPath();
+                trailCtx.strokeStyle = "#3399ff";
+                trailCtx.lineWidth = 3;
+                trailCtx.lineCap = "round";
+                for (let i = 0; i < leftTrail.length - 1; i++) {
+                    trailCtx.beginPath();
+                    trailCtx.moveTo(leftTrail[i].x, leftTrail[i].y);
+                    trailCtx.lineTo(leftTrail[i+1].x, leftTrail[i+1].y);
+                    trailCtx.stroke();
+                }
+                for (let p of leftTrail) {
+                    trailCtx.beginPath();
+                    trailCtx.arc(p.x, p.y, 3, 0, 2*Math.PI);
+                    trailCtx.fillStyle = "#66ccff";
+                    trailCtx.fill();
+                }
+            }
+            // Правая рука (красная)
+            if (rightTrail.length > 1) {
+                trailCtx.beginPath();
+                trailCtx.strokeStyle = "#ff5555";
+                trailCtx.lineWidth = 3;
+                trailCtx.lineCap = "round";
+                for (let i = 0; i < rightTrail.length - 1; i++) {
+                    trailCtx.beginPath();
+                    trailCtx.moveTo(rightTrail[i].x, rightTrail[i].y);
+                    trailCtx.lineTo(rightTrail[i+1].x, rightTrail[i+1].y);
+                    trailCtx.stroke();
+                }
+                for (let p of rightTrail) {
+                    trailCtx.beginPath();
+                    trailCtx.arc(p.x, p.y, 3, 0, 2*Math.PI);
+                    trailCtx.fillStyle = "#ff8888";
+                    trailCtx.fill();
+                }
+            }
+            
+            // Последние точки – крупные
+            if (leftTrail.length) {
+                const last = leftTrail[leftTrail.length-1];
+                trailCtx.beginPath();
+                trailCtx.arc(last.x, last.y, 7, 0, 2*Math.PI);
+                trailCtx.fillStyle = "#3399ff";
+                trailCtx.fill();
+                trailCtx.beginPath();
+                trailCtx.arc(last.x, last.y, 3, 0, 2*Math.PI);
+                trailCtx.fillStyle = "#fff";
+                trailCtx.fill();
+            }
+            if (rightTrail.length) {
+                const last = rightTrail[rightTrail.length-1];
+                trailCtx.beginPath();
+                trailCtx.arc(last.x, last.y, 7, 0, 2*Math.PI);
+                trailCtx.fillStyle = "#ff5555";
+                trailCtx.fill();
+                trailCtx.beginPath();
+                trailCtx.arc(last.x, last.y, 3, 0, 2*Math.PI);
+                trailCtx.fillStyle = "#fff";
+                trailCtx.fill();
+            }
+        }
+        
+        // Добавить точку в траекторию конкретной руки
+        function addTrailPoint(handType, point) {
+            if (!point) return;
+            let trailArray;
+            let lastPoint;
+            if (handType === 'left') {
+                trailArray = leftTrail;
+                lastPoint = lastLeft;
+            } else {
+                trailArray = rightTrail;
+                lastPoint = lastRight;
+            }
+            if (lastPoint && Math.hypot(lastPoint.x - point.x, lastPoint.y - point.y) < 3) return;
+            trailArray.push({ x: point.x, y: point.y });
+            if (trailArray.length > 500) trailArray.shift();
+            if (handType === 'left') lastLeft = point;
+            else lastRight = point;
+            redrawTrails();
+        }
+        
+        function clearTrails() {
+            leftTrail = [];
+            rightTrail = [];
+            lastLeft = null;
+            lastRight = null;
+            redrawTrails();
+        }
+        
+        // ----- Отрисовка скелета рук на videoCanvas -----
+        function drawHandLandmarks(ctx, landmarks, isRight) {
+            // Рисуем соединения (по заданным MediaPipe индексам)
+            const connections = [
+                [0,1], [1,2], [2,3], [3,4],          // большой палец
+                [0,5], [5,6], [6,7], [7,8],          // указательный
+                [0,9], [9,10], [10,11], [11,12],      // средний
+                [0,13], [13,14], [14,15], [15,16],    // безымянный
+                [0,17], [17,18], [18,19], [19,20],    // мизинец
+                [0,5], [5,9], [9,13], [13,17]         // соединения между пальцами
+            ];
+            const color = isRight ? "#ff6666" : "#66ccff";
+            ctx.strokeStyle = color;
+            ctx.lineWidth = 3;
+            ctx.fillStyle = "#ffffff";
+            
+            // Рисуем линии
+            connections.forEach(conn => {
+                const p1 = landmarks[conn[0]];
+                const p2 = landmarks[conn[1]];
+                if (p1 && p2 && p1.visibility > 0.5 && p2.visibility > 0.5) {
+                    ctx.beginPath();
+                    ctx.moveTo(p1.x * W, p1.y * H);
+                    ctx.lineTo(p2.x * W, p2.y * H);
+                    ctx.stroke();
+                }
+            });
+            // Рисуем точки
+            for (let i = 0; i < landmarks.length; i++) {
+                const lm = landmarks[i];
+                if (lm.visibility > 0.5) {
+                    ctx.beginPath();
+                    ctx.arc(lm.x * W, lm.y * H, 5, 0, 2*Math.PI);
+                    ctx.fillStyle = "#fff";
+                    ctx.fill();
+                    ctx.beginPath();
+                    ctx.arc(lm.x * W, lm.y * H, 2, 0, 2*Math.PI);
+                    ctx.fillStyle = color;
+                    ctx.fill();
+                }
+            }
+        }
+        
+        // ----- MediaPipe Hands обратный вызов -----
+        let hands = null;
+        let camera = null;
+        
+        function onHandResults(results) {
+            // Очищаем флаги
+            leftDetected = false;
+            rightDetected = false;
+            
+            // Рисуем видео на videoCanvas
+            videoCtx.save();
+            videoCtx.clearRect(0, 0, W, H);
+            if (results.image) {
+                videoCtx.drawImage(results.image, 0, 0, W, H);
+            }
+            
+            // Обрабатываем каждую руку
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                for (let i = 0; i < results.multiHandLandmarks.length; i++) {
+                    const landmarks = results.multiHandLandmarks[i];
+                    const handedness = results.multiHandedness[i].label; // "Left" или "Right"
+                    const isRight = (handedness === "Right");
+                    
+                    // Отрисовка скелета на videoCanvas
+                    drawHandLandmarks(videoCtx, landmarks, isRight);
+                    
+                    // Берём центр запястья (landmark 0) для траектории
+                    const wrist = landmarks[0];
+                    let x = wrist.x * W;
+                    let y = wrist.y * H;
+                    x = Math.min(Math.max(0, x), W);
+                    y = Math.min(Math.max(0, y), H);
+                    
+                    if (handedness === "Left") {
+                        leftDetected = true;
+                        addTrailPoint('left', { x, y });
+                    } else {
+                        rightDetected = true;
+                        addTrailPoint('right', { x, y });
+                    }
+                }
+            }
+            videoCtx.restore();
+            
+            // Обновляем статус трекера
+            if (leftDetected || rightDetected) {
+                statusDiv.innerHTML = "🟢 ТРЕКЕР АКТИВЕН";
+                statusDiv.className = "tracker-status status-active";
+            } else {
+                statusDiv.innerHTML = "🔴 ТРЕКЕР ВЫКЛ";
+                statusDiv.className = "tracker-status status-inactive";
+            }
+        }
+        
+        // ----- Инициализация MediaPipe Hands и камеры -----
+        async function init() {
+            const videoElement = document.getElementById('webcam');
+            hands = new Hands({
+                locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+            });
+            hands.setOptions({
+                maxNumHands: 2,
+                modelComplexity: 1,
+                minDetectionConfidence: 0.5,
+                minTrackingConfidence: 0.5
+            });
+            hands.onResults(onHandResults);
+            
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 800 }, height: { ideal: 600 } } });
+                videoElement.srcObject = stream;
+                await new Promise(resolve => {
+                    videoElement.onloadedmetadata = () => {
+                        videoElement.play();
+                        resolve();
+                    };
+                });
+                camera = new Camera(videoElement, {
+                    onFrame: async () => {
+                        await hands.send({ image: videoElement });
+                    },
+                    width: W,
+                    height: H
+                });
+                camera.start();
+                console.log("Камера и руки запущены");
+            } catch(e) {
+                console.error(e);
+                statusDiv.innerHTML = "⚠️ Ошибка камеры";
+            }
+        }
+        
+        // Запуск
+        clearBlackCanvas();
+        init();
+        clearBtn.addEventListener('click', clearTrails);
+        window.addEventListener('beforeunload', () => {
+            if (camera) camera.stop();
+            const vid = document.getElementById('webcam');
+            if (vid && vid.srcObject) vid.srcObject.getTracks().forEach(t => t.stop());
+        });
+    })();
+</script>
+</body>
+</html>
